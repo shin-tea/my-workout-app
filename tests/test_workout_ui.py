@@ -51,7 +51,7 @@ class MobileFlowTests(unittest.TestCase):
 
     def test_direct_history_opens_previous_workout_without_changing_exercise(self):
         app = self.app()
-        app.button[0].click().run()
+        app.button(key="view_history").click().run()
         self.assertFalse(app.exception)
         selector = next(item for item in app.selectbox if item.label == "Workout date")
         self.assertEqual((datetime.date.today() - selector.value).days, 7)

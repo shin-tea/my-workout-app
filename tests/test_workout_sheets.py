@@ -20,8 +20,11 @@ class FakeSheet:
         assert number == 1
         return list(self.headers)
 
-    def get_all_records(self):
-        return [{header: row.get(header, '') for header in self.headers} for row in self.rows]
+    def get_all_records(self, numericise_ignore=()):
+        # The app reads with numericise_ignore=['all']: every cell comes back as text.
+        as_text = list(numericise_ignore) == ['all']
+        return [{header: (str(row.get(header, '')) if as_text else row.get(header, ''))
+                 for header in self.headers} for row in self.rows]
 
     def update_cell(self, row, column, value):
         assert row == 1
@@ -57,21 +60,38 @@ class FakeSpreadsheet:
     def batch_update(self, body):
         self.requests.append(body)
 
+    def values_batch_get(self, ranges):
+        self.value_requests = getattr(self, 'value_requests', []) + [list(ranges)]
+        result = []
+        for name in ranges:
+            sheet = self.sheets[name.strip("'").replace("''", "'")]
+            values = [list(sheet.headers)] if sheet.headers else []
+            values += [[str(row.get(header, '')) for header in sheet.headers] for row in sheet.rows]
+            # The API omits trailing blank cells.
+            while values and values[-1] == []:
+                values.pop()
+            values = [row[:max([i + 1 for i, cell in enumerate(row) if cell != ''], default=0)] for row in values]
+            result.append({'range': name, 'values': values} if values else {'range': name})
+        return {'valueRanges': result}
+
 
 class PersistenceTests(unittest.TestCase):
     def test_worksheet_metadata_lookup_is_cached_and_can_be_cleared(self):
         spreadsheet = MagicMock()
         worksheet = MagicMock()
-        spreadsheet.worksheet.return_value = worksheet
+        worksheet.title = sheets.TRAINING_LOG
+        spreadsheet.worksheets.return_value = [worksheet]
 
         sheets.clear_sheet_cache()
         self.assertIs(sheets.get_worksheet(spreadsheet, sheets.TRAINING_LOG), worksheet)
         self.assertIs(sheets.get_worksheet(spreadsheet, sheets.TRAINING_LOG), worksheet)
-        self.assertEqual(spreadsheet.worksheet.call_count, 1)
+        self.assertEqual(spreadsheet.worksheets.call_count, 1)
 
         sheets.clear_sheet_cache()
         self.assertIs(sheets.get_worksheet(spreadsheet, sheets.TRAINING_LOG), worksheet)
-        self.assertEqual(spreadsheet.worksheet.call_count, 2)
+        self.assertEqual(spreadsheet.worksheets.call_count, 2)
+        with self.assertRaisesRegex(ValueError, "Sheet 'Nope' not found"):
+            sheets.get_worksheet(spreadsheet, 'Nope')
 
     def test_read_log_fetches_only_log_and_keeps_headers_when_empty(self):
         spreadsheet = MagicMock()
@@ -79,17 +99,20 @@ class PersistenceTests(unittest.TestCase):
         headers = ['ID', 'Date', 'ExerciseID', 'Weight']
         log.row_values.return_value = headers
         log.get_all_records.return_value = []
-        spreadsheet.worksheet.return_value = log
+        log.title = sheets.TRAINING_LOG
+        spreadsheet.worksheets.return_value = [log]
+        sheets.clear_sheet_cache()
 
         frame = sheets.read_log(spreadsheet)
         self.assertEqual(list(frame.columns), headers)
         self.assertEqual(frame.attrs['sheet_headers'], headers)
-        spreadsheet.worksheet.assert_called_once_with(sheets.TRAINING_LOG)
+        spreadsheet.worksheets.assert_called_once_with()
 
     def test_append_with_cached_headers_skips_header_and_master_reads(self):
         spreadsheet = MagicMock()
         log = MagicMock()
-        spreadsheet.worksheet.return_value = log
+        log.title = sheets.TRAINING_LOG
+        spreadsheet.worksheets.return_value = [log]
         sheets.clear_sheet_cache()
         log_headers = ['Date', 'ID', 'ExerciseID', 'Exercise', 'Weight']
         master_headers = ['exercise_name', 'exercise_id']
@@ -103,8 +126,7 @@ class PersistenceTests(unittest.TestCase):
             )
 
         self.assertEqual(log.row_values.call_count, 0)
-        self.assertEqual(spreadsheet.worksheet.call_count, 1)
-        self.assertTrue(all(call.args[0] == sheets.TRAINING_LOG for call in spreadsheet.worksheet.call_args_list))
+        self.assertEqual(spreadsheet.worksheets.call_count, 1)
         self.assertEqual(log.append_row.call_count, 2)
         first_values = log.append_row.call_args_list[0].args[0]
         self.assertEqual(first_values[0], '2026/01/01')
@@ -116,24 +138,51 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(log.append_row.call_args_list[0].kwargs['value_input_option'], 'USER_ENTERED')
 
     def test_read_reference_data_fetches_only_reference_sheets(self):
+        sheets.clear_sheet_cache()
         spreadsheet = MagicMock()
-        training_log = MagicMock()
-        training_log.title = sheets.TRAINING_LOG
-        sheets_by_title = [training_log]
-        for title in (sheets.EXERCISE_MASTER, sheets.CONSTANTS, sheets.TEMPLATE_MASTER):
+        sheets_by_title = []
+        for title in (sheets.TRAINING_LOG, sheets.EXERCISE_MASTER, sheets.CONSTANTS, sheets.TEMPLATE_MASTER):
             worksheet = MagicMock()
             worksheet.title = title
-            worksheet.get_all_records.return_value = []
-            worksheet.row_values.return_value = ['id']
             sheets_by_title.append(worksheet)
         spreadsheet.worksheets.return_value = sheets_by_title
+        spreadsheet.values_batch_get.return_value = {'valueRanges': [
+            {'values': [['exercise_id', 'exercise_name'], ['27', 'Row']]},
+            {'values': [['Category', 'Value'], ['Unit', 'kg']]},
+            {'values': [['template_id', 'template_name', 'exercise_ids']]},
+        ]}
 
-        result = sheets.read_reference_data(spreadsheet)
-        self.assertEqual(len(result), 3)
+        master, constants, templates = sheets.read_reference_data(spreadsheet)
         spreadsheet.worksheets.assert_called_once_with()
+        spreadsheet.values_batch_get.assert_called_once_with(
+            ["'Exercise Master'", "'Constants'", "'Template Master'"])
         self.assertEqual(spreadsheet.worksheet.call_count, 0)
-        training_log.get_all_records.assert_not_called()
-        sheets_by_title[1].get_all_records.assert_called_once_with()
+        for worksheet in sheets_by_title:
+            worksheet.get_all_records.assert_not_called()
+            worksheet.row_values.assert_not_called()
+        self.assertEqual(master.to_dict('records'), [{'exercise_id': '27', 'exercise_name': 'Row'}])
+        self.assertEqual(list(templates.columns), ['template_id', 'template_name', 'exercise_ids'])
+        # The Training Log read reuses the same sheet list.
+        sheets.get_worksheet(spreadsheet, sheets.TRAINING_LOG)
+        spreadsheet.worksheets.assert_called_once_with()
+
+    def test_batch_values_are_padded_and_kept_as_text_like_read_records(self):
+        frame = sheets.table_from_values([
+            ['ID', 'Weight', 'Memo', 'Extra'], ['1', '62.5', '', 'x'], ['2', '60'], ['007', 'heavy', '1.0'],
+        ])
+        self.assertEqual(frame.attrs['sheet_headers'], ['ID', 'Weight', 'Memo', 'Extra'])
+        self.assertEqual(frame.to_dict('records'), [
+            {'ID': '1', 'Weight': '62.5', 'Memo': '', 'Extra': 'x'},
+            {'ID': '2', 'Weight': '60', 'Memo': '', 'Extra': ''},
+            {'ID': '007', 'Weight': 'heavy', 'Memo': '1.0', 'Extra': ''},
+        ])
+        self.assertTrue(sheets.table_from_values([]).empty)
+        self.assertEqual(sheets.table_from_values([['a', 'b']]).attrs['sheet_headers'], ['a', 'b'])
+        with self.assertRaisesRegex(ValueError, 'duplicates'):
+            sheets.table_from_values([['a', 'a'], ['1', '2']])
+
+    def test_sheet_names_with_quotes_are_escaped(self):
+        self.assertEqual(sheets.quoted_sheet_range("Bob's Log"), "'Bob''s Log'")
 
     def test_new_log_stores_lookup_formula_in_actual_exercise_column(self):
         log = FakeSheet(sheets.TRAINING_LOG, ['ID', 'ExerciseID', 'Exercise', 'Weight'])
@@ -192,7 +241,7 @@ class PersistenceTests(unittest.TestCase):
         record = {'template_name': 'Pull', 'exercise_ids': '27|52', 'created_at': '2026/10/17', 'memo': ''}
         sheets.save_template(spreadsheet, record)
         values, mode = template.appended[0]
-        self.assertEqual(values, ['TMP010', 'Pull', '27|52', '2026/10/17', '', ''])
+        self.assertEqual(values, ['TMP010', "'Pull", '27|52', '2026/10/17', '', ''])
         self.assertEqual(mode, 'USER_ENTERED')
         sheets.save_template(spreadsheet, {'template_name': 'New name'}, 'TMP002')
         self.assertEqual(template.updates, [([{'range': 'B3', 'values': [['New name']]}], 'RAW')])
@@ -207,26 +256,132 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual([r['deleteDimension']['range']['startIndex'] for r in requests], [3, 1])
         self.assertTrue(all(r['deleteDimension']['range']['sheetId'] == 42 for r in requests))
 
-    def test_loading_creates_template_headers_and_migrates_memo_once(self):
+    def test_loading_never_creates_sheets_or_columns(self):
         spreadsheet = FakeSpreadsheet(
             FakeSheet(sheets.TRAINING_LOG, ['ID']),
             FakeSheet(sheets.EXERCISE_MASTER, ['exercise_id']),
             FakeSheet(sheets.CONSTANTS, ['Category']),
         )
-        self.assertEqual(len(sheets.read_data(spreadsheet)), 4)
-        template = spreadsheet.worksheet(sheets.TEMPLATE_MASTER)
-        self.assertEqual(template.headers, sheets.TEMPLATE_HEADERS)
-        sheets.read_data(spreadsheet)
-        self.assertEqual(len(template.appended), 1)
-        template.headers.remove('memo')
-        sheets.read_data(spreadsheet)
-        self.assertEqual(template.headers, sheets.TEMPLATE_HEADERS)
+        log, master, constants, templates = sheets.read_data(spreadsheet)
+        self.assertNotIn(sheets.TEMPLATE_MASTER, spreadsheet.sheets)
+        self.assertTrue(templates.attrs['missing_sheet'])
+        self.assertTrue(templates.empty)
+        memo_less = FakeSheet(sheets.TEMPLATE_MASTER, ['template_id', 'template_name', 'exercise_ids'])
+        spreadsheet.sheets[sheets.TEMPLATE_MASTER] = memo_less
+        sheets.clear_sheet_cache()  # Reload after the sheet was added.
+        templates = sheets.read_reference_data(spreadsheet)[2]
+        self.assertEqual(memo_less.headers, ['template_id', 'template_name', 'exercise_ids'])
+        self.assertEqual(list(templates.columns), ['template_id', 'template_name', 'exercise_ids'])
+        self.assertFalse(templates.attrs.get('missing_sheet', False))
+
+    def test_template_update_into_a_missing_column_fails_without_writing(self):
+        template = FakeSheet(sheets.TEMPLATE_MASTER, ['template_id', 'template_name', 'exercise_ids'],
+                             [{'template_id': 'TMP001', 'template_name': 'Push', 'exercise_ids': '1'}])
+        with self.assertRaisesRegex(ValueError, 'memo not found'):
+            sheets.save_template(FakeSpreadsheet(template), {'template_name': 'Push 2', 'memo': 'x'}, 'TMP001')
+        self.assertEqual(template.updates, [])
+
+    def test_text_is_compared_exactly_and_a_vanished_column_is_a_change(self):
+        shown = {'template_name': 'Push', 'exercise_ids': '27|28', 'memo': 'Week 1.0'}
+        self.assertFalse(sheets.same_record(shown, dict(shown, memo='Week 1'), sheets.TEMPLATE_COMPARED_FIELDS))
+        self.assertFalse(sheets.same_record(shown, dict(shown, memo='Week 1.0 '), sheets.TEMPLATE_COMPARED_FIELDS))
+        self.assertTrue(sheets.same_record(shown, dict(shown, exercise_ids='27, 28'), sheets.TEMPLATE_COMPARED_FIELDS))
+        without_memo = {key: value for key, value in shown.items() if key != 'memo'}
+        self.assertFalse(sheets.same_record(shown, without_memo, sheets.TEMPLATE_COMPARED_FIELDS))
+        self.assertTrue(sheets.same_record(without_memo, without_memo, sheets.TEMPLATE_COMPARED_FIELDS))
+
+    def test_template_changed_or_replaced_elsewhere_is_not_overwritten_or_deleted(self):
+        shown = {'template_id': 'TMP003', 'template_name': 'Push', 'exercise_ids': '1|2',
+                 'created_at': '2026/12/01', 'memo': ''}
+        # Meanwhile TMP003 was deleted and a different template reused the ID.
+        replaced = dict(shown, template_name='Legs', exercise_ids='7', created_at='2026/12/23')
+        template = FakeSheet(sheets.TEMPLATE_MASTER, sheets.TEMPLATE_HEADERS, [replaced], sheet_id=5)
+        spreadsheet = FakeSpreadsheet(template)
+        with self.assertRaisesRegex(ValueError, 'changed in another view'):
+            sheets.save_template(spreadsheet, {'template_name': 'Push v2'}, 'TMP003', expected=shown)
+        with self.assertRaisesRegex(ValueError, 'changed in another view'):
+            sheets.delete_templates(spreadsheet, ['TMP003'], {'TMP003': shown})
+        self.assertEqual(template.updates, [])
+        self.assertEqual(spreadsheet.requests, [])
+
+    def test_unchanged_template_updates_and_deletes_with_numeric_values_from_sheet(self):
+        shown = {'template_id': 'TMP001', 'template_name': 'Push', 'exercise_ids': '27',
+                 'created_at': '2026/12/01', 'memo': ''}
+        # gspread returns a lone numeric ID as a number.
+        template = FakeSheet(sheets.TEMPLATE_MASTER, sheets.TEMPLATE_HEADERS,
+                             [dict(shown, exercise_ids=27)], sheet_id=5)
+        spreadsheet = FakeSpreadsheet(template)
+        sheets.save_template(spreadsheet, {'memo': 'new'}, 'TMP001', expected=shown)
+        self.assertEqual(template.updates, [([{'range': 'E2', 'values': [['new']]}], 'RAW')])
+        sheets.delete_templates(spreadsheet, ['TMP001'], {'TMP001': shown})
+        self.assertEqual(len(spreadsheet.requests), 1)
 
     def test_missing_record_reports_error_instead_of_overwriting_another_row(self):
         template = FakeSheet(sheets.TEMPLATE_MASTER, sheets.TEMPLATE_HEADERS, [{'template_id': 'TMP001'}])
         with self.assertRaisesRegex(ValueError, 'no longer exists'):
             sheets.save_template(FakeSpreadsheet(template), {'template_name': 'New'}, 'TMP002')
         self.assertEqual(template.updates, [])
+
+
+
+class FormulaSafetyTests(unittest.TestCase):
+    LOG_HEADERS = ['Date', 'ID', 'ExerciseID', 'Exercise', 'Weight', 'Unit', 'Reps', 'RPE', 'Memo']
+    MASTER_HEADERS = ['exercise_id', 'exercise_name']
+
+    def setUp(self):
+        sheets.clear_sheet_cache()
+
+    def test_new_log_keeps_formula_like_memo_as_text_and_returns_saved_row(self):
+        log = FakeSheet('Training Log', self.LOG_HEADERS)
+        master = FakeSheet('Exercise Master', self.MASTER_HEADERS)
+        record = {'Date': '2026/01/10', 'ExerciseID': '27', 'Weight': -20.0, 'Unit': 'kg',
+                  'Reps': 8, 'RPE': 8.5, 'Memo': '=1+1'}
+        saved = sheets.append_log(FakeSpreadsheet(log, master), record)
+        values, mode = log.appended[0]
+        self.assertEqual(mode, 'USER_ENTERED')
+        row = dict(zip(self.LOG_HEADERS, values))
+        self.assertEqual(row['Memo'], "'=1+1")
+        self.assertEqual(row['Date'], '2026/01/10')
+        self.assertEqual(row['Weight'], -20.0)
+        self.assertTrue(row['Exercise'].startswith('=IF('))
+        self.assertEqual(saved['Memo'], '=1+1')
+        self.assertEqual(saved['ID'], row['ID'])
+        self.assertEqual(saved['RPE'], 8.5)
+
+    def test_new_template_keeps_formula_like_name_and_memo_as_text(self):
+        template = FakeSheet('Template Master', sheets.TEMPLATE_HEADERS)
+        sheets.save_template(FakeSpreadsheet(template), {
+            'template_name': '=1+1', 'exercise_ids': '27|28', 'memo': '+5kg next time',
+            'created_at': '2026/01/10',
+        })
+        row = dict(zip(sheets.TEMPLATE_HEADERS, template.appended[0][0]))
+        self.assertEqual(row['template_name'], "'=1+1")
+        self.assertEqual(row['memo'], "'+5kg next time")
+        self.assertEqual(row['created_at'], '2026/01/10')
+        self.assertEqual(row['exercise_ids'], '27|28')
+
+    def test_text_columns_are_stored_as_typed_and_other_values_are_parsed(self):
+        for typed in ('001', '1/2', '10%', 'TRUE', 'slow tempo'):
+            self.assertEqual(sheets.literal_text('Memo', typed), "'" + typed)
+        self.assertEqual(sheets.literal_text('Memo', ''), '')
+        self.assertEqual(sheets.literal_text('Weight', -2.5), -2.5)
+        self.assertEqual(sheets.literal_text('ExerciseID', '27'), '27')
+        self.assertEqual(sheets.literal_text('Date', '2026/12/23'), '2026/12/23')
+
+    def test_added_set_with_number_like_memo_can_be_deleted_before_reload(self):
+        from workout_data import history_update_requests, prepare_log
+        import pandas as pd
+        log = FakeSheet('Training Log', self.LOG_HEADERS)
+        master = FakeSheet('Exercise Master', self.MASTER_HEADERS)
+        record = {'Date': '2026/01/10', 'ExerciseID': '27', 'Weight': 60.0, 'Unit': 'kg',
+                  'Reps': 8, 'RPE': '', 'Memo': '001'}
+        saved = sheets.append_log(FakeSpreadsheet(log, master), record)
+        # Sheets drops the apostrophe: the stored cell is the text "001".
+        stored = {key: (value[1:] if isinstance(value, str) and value.startswith("'") else value)
+                  for key, value in zip(self.LOG_HEADERS, log.appended[0][0])}
+        shown = prepare_log(pd.DataFrame([saved]), pd.DataFrame([{'exercise_id': 27, 'exercise_name': 'Row'}]))
+        requests = history_update_requests(1, self.LOG_HEADERS, [stored], {}, [saved['ID']], shown.to_dict('records'))
+        self.assertEqual(len(requests), 1)
 
 
 if __name__ == '__main__':

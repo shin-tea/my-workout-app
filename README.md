@@ -1,118 +1,90 @@
 # my-workout-app
 
-Streamlit workout tracker backed by Google Sheets. Run with `streamlit run main.py`.
+Google スプレッドシートを記録先とする、Streamlit 製の筋トレ記録アプリです。`streamlit run main.py` で起動します。
 
-## Code layout
+## コード構成
 
-- `main.py`: screen rendering, input fields and save feedback. `main()` loads the
-  data once, then renders Log, Analysis, History & Edit and Templates.
-- `workout_sheets.py`: Google Sheets connection, reads and writes. Existing records
-  are updated by ID using current sheet row positions; sheets are never cleared.
-- `workout_data.py`: ID matching, shared analysis columns, template IDs and sheet
-  request construction. No Streamlit or Google connection is needed here.
-- `tests/`: offline tests for data handling and sheet writes using in-memory sheets.
+- `main.py`: 画面描画、入力欄、保存時の通知。`main()` はデータを一度読み込み、開いている画面(Log / Analysis / History / Templates)だけを描画します。
+- `workout_sheets.py`: Google Sheets への接続、読み込み、書き込み。既存レコードは最新の行位置を確認したうえで ID で更新し、シートを丸ごと消去することはありません。
+- `workout_data.py`: ID の照合、各画面で共通の分析用列、テンプレート ID、シート更新リクエストの組み立て。Streamlit や Google への接続は不要です。
+- `tests/`: メモリ上の疑似シートを使った、データ処理とシート書き込みのオフラインテスト。
 
-Template creation and editing share one form. All screens use the same prepared
-log data, and exercise selectors store IDs while displaying names from the master.
+テンプレートの新規作成と編集は同じフォームを使います。全画面で同じ整形済みログを使い、種目の選択欄は ID を保持しつつマスターの種目名を表示します。
 
-## Exercise names are derived from ExerciseID
+## 種目名は ExerciseID から決まる
 
-`Exercise Master.exercise_id` is the source of truth. The app resolves log names
-from this ID on every load and uses the ID for analysis and previous-set defaults.
-Unknown IDs remain visible in History & Edit with an explicit warning.
+`Exercise Master.exercise_id` を正とします。アプリは読み込みのたびにこの ID からログの種目名を解決し、分析や前回値の初期値にも ID を使います。マスターにない ID は History に警告付きで表示されます。
 
-New log rows store a lookup formula in `Training Log.Exercise`. History edits
-update only editable cells and delete rows in descending order in one Sheets
-batch, preserving the lookup formulas and other sheet contents.
+新しく追加する行の `Training Log.Exercise` には参照用の数式を保存します。History での編集は編集可能なセルだけを更新し、削除は 1 回の Sheets バッチで下の行から順に行うため、参照用数式やその他のシート内容は保たれます。
 
-For existing Google Sheets records, enter this formula in `Training Log!E2` and
-fill down through the last record (standard layout: ExerciseID in C, Exercise in E;
-master IDs in A and names in C):
+既存の記録には、`Training Log!E2` に次の数式を入れて最終行までフィルしてください(標準レイアウト: ExerciseID が C 列、Exercise が E 列、マスターの ID が A 列、名前が C 列)。
 
 ```excel
 =IF(INDEX($C:$C,ROW())="","",IFERROR(INDEX('Exercise Master'!$C:$C,MATCH(IFERROR(VALUE(INDEX($C:$C,ROW())),INDEX($C:$C,ROW())),'Exercise Master'!$A:$A,0)),"Unknown ExerciseID: "&INDEX($C:$C,ROW())))
 ```
 
-Use individual row formulas, not an ARRAYFORMULA: the app appends its own formula
-for each new record. A master name change then updates all existing row formulas.
-Changing an ID takes precedence over any previous name. In the supplied snapshot,
-this means the 16 rows named One Hand Arm Curl with ID 40 resolve to Preacher Curl
-(Machine); the IDs themselves are not changed.
+ARRAYFORMULA ではなく行ごとの数式にしてください(アプリは新しい行ごとに数式を追加します)。マスターで名前を変えると既存行の表示もすべて変わります。ID を変えた場合は、以前の名前より ID が優先されます。提供されたスナップショットでは、One Hand Arm Curl という名前で ID 40 の 16 行は Preacher Curl (Machine) と表示されます(ID 自体は変更しません)。
 
-Offline checks: `python -m unittest discover -s tests -v`.
+オフラインテスト: `python -m unittest discover -s tests -v`
 
-## Record IDs and concurrent edits
+## レコード ID と同時編集
 
-New workout records receive a UUID at save time. Existing numeric record IDs and
-all exercise IDs remain valid; existing rows do not need migration. UUIDs identify
-records and are not used to infer when a set was performed.
+新しい記録には保存時に UUID を付けます。既存の数値 ID や種目 ID はそのまま有効で、既存行の移行は不要です。UUID はレコードの識別用で、実施時刻の推定には使いません。
 
-History keeps the original rows shown in each editor and sends only fields that
-the user actually changed. Before writing, the app reads the current sheet and
-checks those fields against the originals. Conflicting edits, missing records and
-duplicate IDs stop the whole save with a Reload message. Deletions also check the
-record's date, exercise ID, target and all editable fields. Click Reload to discard
-the old editor snapshot and start from the latest data.
+History は各表に表示した元の行を保持し、実際に変更した項目だけを送ります。書き込み前に最新のシートを読み、その項目が元の値のままか確認します。競合する編集、消えたレコード、重複 ID があれば保存全体を中止し、Reload を案内します。削除では、日付・種目 ID・部位と編集可能な全項目も確認します。Reload を押すと古い表の内容を破棄し、最新のデータから始めます。
 
-Writes are serialized across sessions in the same app server. The read/check/write
-sequence is not a database transaction against Google Sheets: direct sheet edits
-or a separate server can still race after the check. Strict coordination across
-independent writers would require a shared transactional backend.
+同じアプリサーバー内では、書き込みをセッション間で直列化しています。ただし「読む→確認→書く」は Google Sheets 上のトランザクションではないため、シートの直接編集や別サーバーからの書き込みとは確認後に競合し得ます。独立した書き込み元どうしを厳密に調停するには、トランザクション対応の共有バックエンドが必要です。
 
-## Invalid values and previous-set defaults
+## 不正な値と前回値の初期値
 
-Date, Weight and Reps keep their original source values alongside parsed analysis
-values. Invalid dates, non-finite/non-numeric weights, invalid repetitions and
-blank/duplicate record IDs appear in Records needing correction with their sheet
-row numbers. They are excluded from charts and editable history, not changed to
-zero or written back automatically. Correct those values in Training Log, then
-Reload. Mixed slash/hyphen date formats are accepted.
+Date・Weight・Reps は、分析用に変換した値とは別に元の値を保持します。不正な日付、有限でない/数値でない重量、不正な回数、空欄/重複したレコード ID は、シートの行番号付きで History 上部の「need correction」に表示されます。これらはグラフや編集対象から除外されますが、0 に置き換えたり自動で書き戻したりはしません。Training Log で値を直してから Reload してください。日付はスラッシュ区切りとハイフン区切りが混在していても読み込めます。
 
-Previous-set defaults come from the latest valid workout date for the selected
-exercise. Sets on the same date follow sheet row order, so a backdated record does
-not replace a newer workout's defaults. Negative assistance weights are retained,
-but are not used as defaults in the non-negative weight entry form.
+前回値の初期値は、選択した種目の有効な記録のうち最新の日付から取ります。同じ日のセットはシートの行順に従うため、過去日付で追加した記録が新しいワークアウトの初期値を置き換えることはありません。マイナスの補助重量は保持され、補助種目では重量欄にマイナスを入力でき、初期値にも使われます。
 
-## Save performance
+RPE は任意です。空欄・数値以外・範囲外(1〜10 以外)の RPE は空欄として表示し、セットを除外することはありません。競合確認にはシート上の元の値を使うため、こうしたセットも History で修正・削除できます。単位 `lb`・`lbs`・`pound`・`pounds` は分析時に kg へ換算します。
 
-The UI caches Training Log separately from exercise, constants and template data.
-A log save invalidates only Training Log; description and template saves refresh
-only reference data. The saved log is still read back from Google Sheets before
-displaying updated results. History conflict checks always read fresh sheet values.
+シートは全セルを文字列として読み込み(`numericise_ignore=["all"]`)、数値に変換するのは ID・重量・回数・RPE だけです。Unit・Set Type・Memo・テンプレート名などは文字列のまま扱うため、メモ "001" は保存→Reload→再編集でも "001" のままです。書き込み時も、自由記述の列は先頭にアポストロフィを付けて常にテキストとして保存し、`=`・`+`・`-`・`@` で始まる値が数式として解釈されないようにしています。
 
-New records reuse the loaded column headers and a cached worksheet handle. After
-the initial load, adding a set normally needs just the append request and a log
-read, without re-fetching master headers or all reference sheets. Read operations
-also reuse headers returned with records rather than requesting them separately.
-If you manually reorder sheet columns or replace a worksheet, click Reload before
-entering records so both headers and worksheet metadata are refreshed.
+Training Log に任意列(Unit・RPE・Set Type・Memo)がない場合、列の追加は行わず、その列の入力欄を Log・Edit last set・History から外し「Training Log has no … column: not recorded.」と表示します(表示上は空欄、Unit は kg として扱います)。存在しない列への書き込みは黙って捨てず、保存前にエラーで止めます。
 
-## Recording and analysis
+## 保存と読み込みの速度
 
-Log keeps exercise selection, weight/reps and Add Log above the comparison table.
-Template, muscle, date and menu search settings are collapsed by default.
-Menus do not accept typing by default, avoiding the mobile keyboard; enable
-"Enable typing to search menus" when needed. Streamlit 1.61+ is required for
-the mobile keyboard fix with `filter_mode=None`.
+Training Log と、種目マスター・定数・テンプレートは別々にキャッシュします。初回読み込み(と Reload)の読み取りは、シート一覧、Training Log、Exercise Master / Constants / Template Master の一括取得の 3 回です。
 
-"View history for this exercise" opens a dialog directly from Log, initially on
-the previous workout date. Choose another date or All dates and a 3-month,
-6-month or all-time range. The compact table shows date, set, recorded weight
-with its original unit, and reps; expand Details for RPE, set type and memo.
+セットの追加は追記リクエスト 1 回だけです。保存した行はサーバー全体で共有する保留リストに入り、Training Log を読み直さずにすぐ表示されます(同じサーバーを使う別のブラウザにも表示されます)。次に Training Log を読み込んだとき(Reload、History での保存、1 時間のキャッシュ期限切れ)、その読み込みより前に保存した行は保留リストから外れます。そのため、シート上で直接削除した行が再び現れることはありません。
 
-Log shows the previous workout and the selected day's sets side by side in input
-order. Backdated entries compare against the last workout before that date. Weight
-and repetitions are the main inputs; the weight step is 1 in both Log and History.
-Unit, RPE, set type and memo are under More options. Saving reads back the log before
-showing success and updating the comparison table.
+History での保存は、競合確認のために最新のシートを読み、保存後に Training Log を読み直します。説明文とテンプレートの保存では参照データだけを読み直します。シートの読み込みと保存は所要時間と行数をログ(logger `workout_app`)に出力するので、さらに最適化する前に実測できます。
 
-Analysis follows the exercise selected in Log by default, including subsequent
-exercise changes. Turn off "Use exercise selected in Log" to select independently.
-Table is the default display, ordered by newest workout first with sets in input
-order. Switch to Chart for daily progress, maximum weight or all sets, and a 3-month,
-6-month or all-time range ending on the latest recorded date. Unclassified sets
-are included even when warm-ups (Up) are excluded. Daily progress uses estimated
-1RM for loaded exercises, repetitions for bodyweight exercises and minimum
-absolute assistance weight for assisted exercises, identified by master names
-and equipment. The all-sets view also provides a table so overlapping points do
-not hide individual records. Dates and record counts are shown with each chart.
+シートの列を手で並べ替えたり、ワークシートを差し替え・追加したりした場合は、記録の前に Reload してヘッダーとワークシート情報を更新してください。
+
+## 読み込みで既存シートは変更しない
+
+読み込み時にシートの作成や列の追加は行いません。`Template Master` シート(`template_id`・`template_name`・`exercise_ids` 列)がなければテンプレート機能は無効になり、`memo` 列がなければテンプレートのメモ欄は表示されません。テンプレート ID は TMPnnn 形式のままです。テンプレートの更新・削除の前に、表示した名前・種目 ID・作成日・メモをシートと照合し、違いがあれば中止します。そのため、別の画面で編集されたテンプレートや、削除後に同じ ID で作り直されたテンプレートを上書きすることはありません。マスターにない種目 ID は、"Remove these IDs when saving" にチェックしない限りテンプレートに残ります。
+
+Exercise Master に任意の `exercise_type` 列(`loaded`・`bodyweight`・`assisted`)を置くと、名前や器具による判定より優先されます(必須ではありません)。同名の種目やテンプレートは ID を併記して表示します。
+
+日付の初期値は、サーバーのタイムゾーンではなく日本時間の今日です(環境変数 `APP_TIMEZONE`、既定 `Asia/Tokyo`)。
+
+## 記録と分析
+
+描画されるのは開いている画面だけなので、Log で入力してもグラフや編集表は再描画されません。各画面のメニューの選択は、別の画面を開いている間も保持されます。
+
+Log には、テンプレート選択(テンプレートがある場合)、種目、単位とセット種別、続いて重量・回数・折りたたみの「RPE / Memo」・Add Set、その下に比較表が並びます。RPE はあまり使わない前提で、メモと同じ折りたたみ行(閉じた状態が既定)に入れています。単位とセット種別はフォームの外にあるため、画面の表示と保存される値が常に一致します。日付・部位フィルター・メニュー検索は折りたたまれており、今日以外の日付を選ぶと強調表示されます。テンプレート選択時は、選択日にセットがある種目に印が付き「n/m done」と表示されます。最初はまだセットのない種目から始まり、Next で次の種目へ進みます。保存するとトーストで通知し、RPE とメモはクリア、単位とセット種別は保持します。
+
+メニューは既定では文字入力を受け付けず、スマホのキーボードが開きません。必要なら "Enable typing to search menus" をオンにしてください。`filter_mode=None` によるキーボード対策、画面の遅延描画、メニュー状態の保持には Streamlit 1.61 以上が必要です。幅 600px 以下の画面では、値が読めるよう数値欄の +/- ボタンを隠しています(数値キーボードで入力してください)。あわせて上部の固定ヘッダーと表のフローティングツールバーも隠し、ボタンとの重なりや誤タップを防いでいます。表示確認は iPhone 12 Pro(幅 390px、Safari/WebKit)を基準にしています。
+
+"View history for this exercise" で Log から直接履歴ダイアログを開けます。最初は前回のワークアウト日を表示し、別の日付や All dates、3 か月/6 か月/全期間を選べます。簡易表には日付・セット番号・元の単位付きの重量・回数・RPE を表示し、Details を開くと単位・セット種別・メモも見られます。
+
+Log の比較表には、前回のワークアウトと選択日のセットを入力順に並べ、RPE があれば `60.0 kg × 8 @8` のように表示し、次が何セット目かも示します。過去日付の入力では、その日より前の最後のワークアウトと比較します。
+
+Log の補助機能(いずれも画面を大きく使わないよう、控えめなボタンや折りたたみにしています):
+
+- **前回と同じ**: 「↺ Same as last time (set N): …」で、前回ワークアウトの同じ番目のセット(ウォームアップと本セットは別に数える)の重量と回数を入力欄に入れます。単位が選択肢にない場合は表示しません。
+- **休憩タイマー**: セットを保存すると 60s / 90s / 120s のボタンが出ます。実行中は +30s と Stop。終了時刻はブラウザに保存してブラウザ内で数えるため、再実行や通信は発生せず、タブ切り替えや画面ロック解除の後も残り時間が正しく表示されます。終了時はタップ後に有効になる音と、対応端末では振動で知らせます(iPhone は振動 API がなく、ロック中は確実に鳴らせません)。
+- **直前のセットを修正**: 「✎ Edit last set: …」から、このセッションで保存したセットの重量・回数・単位・セット種別・RPE・メモの修正や削除ができます。History と同じ競合確認を通して保存し、選択肢にない既存の値(例: RPE 5.5)はそのまま保持します。
+- **今日のまとめ**: 「Today: n exercises · n working sets · n/7 days active」の折りたたみで、種目ごとの本セット数と直近 7 日の実施日数を表示します。
+- **推定 1RM と自己ベスト**: 負荷のある種目では「Est. 1RM (kg): today … · previous … · best …」を表示します(Epley 式 `重量 × (1 + 回数 / 30)`、kg 換算)。保存時に、同じ重量での最多回数・最大重量・推定 1RM 更新・補助種目の最小補助を判定し 🏆 のトーストで知らせます。判定はウォームアップと 0 回のセットを除き、保存が成功したときだけ通知します。
+
+History では、月、日付(セット数付き)を選び、その日に複数の種目があれば 1 種目ずつ表示します。表の上に「種目名 · 日付 · 単位」を表示し(単位が混在する日は "mixed units: see Unit column")、編集表は Del・セット番号・重量・回数・RPE を先頭に並べます。RPE は空欄または 1〜10(0.5 刻み)から選びます。不正な値(数値でない重量、マイナスや小数の回数、1〜10 以外の RPE)は保存前に指摘します。削除時は、対象セットごとの日付・種目・セット番号・重量を一覧にした確認画面を表示します。修正が必要なレコードは History の上部に一覧表示します。
+
+Analysis は既定で Log で選んだ種目に追従します(その後の種目変更にも追従)。"Use exercise selected in Log" をオフにすると独立して選べます。既定の表示は表で、新しいワークアウト順・セットは入力順です。Chart に切り替えると、日ごとの進捗、最大重量、日ごとのボリューム(負荷のある種目のみ)、全セットを、最後の記録日までの 3 か月/6 か月/全期間で表示できます。ウォームアップ(Up、Warm-up)を除外しても、種別未設定のセットは含めます。日ごとの進捗は、負荷のある種目では推定 1RM、自重種目では回数、補助種目では補助重量の絶対値の最小値を使います(種目の種類はマスターの名前と器具から判定)。推定 1RM は重量が 0 以下か回数が 0 のセットでは計算せず(記録は残ります)、Log・Analysis の表とグラフ・自己ベスト判定で同じ規則を使います。表の下には期間内の最高推定 1RM とそのセットを表示します。全セット表示では点の重なりで記録が隠れないよう表も表示します。各グラフには期間と件数を表示します。グラフは軸を固定しツールバーを隠しているので、グラフ上をスワイプしてもページがスクロールします。
